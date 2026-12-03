@@ -17,7 +17,7 @@ ba = AllenAtlas()
 one = init_one()
 
 # Settings
-
+"""
 TITLE = 'Frontal cortex (ACA)'
 SUBJECT = 'ZFM-02600'
 DATE = '2021-08-25'
@@ -32,7 +32,7 @@ DATE = '2022-12-08'
 PROBE = 'probe00'
 NEURON = 395
 SCALEBAR = 15
-"""
+
 
 T_BEFORE = 1  # for plotting
 T_AFTER = 2
@@ -73,7 +73,7 @@ print(f'p value task: {p_task.values[0]}')
 
 # %% Plot PSTH
 colors, dpi = figure_style()
-p, ax1 = plt.subplots(1, 1, figsize=(1.5, 2), dpi=dpi)
+p, ax1 = plt.subplots(1, 1, figsize=(1.1, 2), dpi=dpi)
 
 #ax1.add_patch(Rectangle((0, -100), 1, 200, color='royalblue', alpha=0.25, lw=0))
 ax1.plot([0, 0], [-100, 100], color='k', ls='--', lw=0.5)
