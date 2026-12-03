@@ -12,20 +12,29 @@ level of the mouse?
 Pearson correlations are used throughout.
 """
 
+import warnings
 import numpy as np
 import pandas as pd
 import seaborn as sns
 import matplotlib.pyplot as plt
+import statsmodels.api as sm
 import statsmodels.formula.api as smf
 from os.path import join, realpath, dirname, split
 from scipy.stats import pearsonr, chi2, norm
 from statsmodels.stats.multitest import multipletests
+from statsmodels.tools.sm_exceptions import ConvergenceWarning
 from stim_functions import (paths, figure_style, load_subjects, combine_regions,
                             remove_artifact_neurons)
+
+# Silence the mixed model fitting warnings (convergence, boundary, singular covariance);
+# convergence is reported in the printed summary instead
+warnings.simplefilter('ignore', ConvergenceWarning)
+warnings.filterwarnings('ignore', module='statsmodels.regression.mixed_linear_model')
 
 # Settings
 MIN_NEURONS_PER_MOUSE = 5   # min. neurons (or modulated neurons for latency) per mouse and region
 MIN_MICE = 3                # min. number of mice per region to compute a correlation
+MIN_NEURONS_PER_REGION = 5  # min. neurons per region (over all mice) to include the region
 ONLY_MODULATED_FOR_MI = True  # use only significantly modulated neurons for |modulation index|
 ALPHA = 0.05
 
@@ -51,9 +60,26 @@ neurons = neurons[~neurons['region'].isin(['root', 'void'])]
 
 # Quantities
 neurons['abs_mi'] = neurons['mod_index'].abs()
-neurons['latency'] = neurons['latency_peak'] * 1000  # ms
+neurons['latency'] = neurons['latenzy'] * 1000  # ms
+neurons.loc[neurons['latency'] <= 0, 'latency'] = np.nan  # zero latency is not a valid estimate
+
+# Standardized expression for the mixed models (z-scored over mice, not neurons, so mice with
+# many neurons don't dominate the mean and SD); this improves convergence and leaves p-values
+# unchanged. Betas are per SD of expression; divide by FLUO_SD to get per %.
+mouse_fluo = neurons.groupby('subject')['rel_fluo'].first()
+FLUO_MEAN, FLUO_SD = mouse_fluo.mean(), mouse_fluo.std()
+neurons['rel_fluo_z'] = (neurons['rel_fluo'] - FLUO_MEAN) / FLUO_SD
+
 mi_neurons = neurons[neurons['modulated']] if ONLY_MODULATED_FOR_MI else neurons
 lat_neurons = neurons[neurons['modulated'] & neurons['latency'].notna()]
+
+# Drop regions with too few neurons (counted separately for each analysis)
+mi_neurons = mi_neurons.groupby('region').filter(lambda g: g.shape[0] >= MIN_NEURONS_PER_REGION)
+lat_neurons = lat_neurons.groupby('region').filter(lambda g: g.shape[0] >= MIN_NEURONS_PER_REGION)
+
+# All neurons (modulated or not) for the percentage of modulated neurons
+all_neurons = neurons.groupby('region').filter(lambda g: g.shape[0] >= MIN_NEURONS_PER_REGION).copy()
+all_neurons['perc_mod'] = all_neurons['modulated'].astype(float) * 100  # 0 or 100 per neuron
 
 
 def per_region_correlation(df, value):
@@ -74,8 +100,6 @@ def per_region_correlation(df, value):
 
 res_mi, mi_per_mouse = per_region_correlation(mi_neurons, 'abs_mi')
 res_lat, lat_per_mouse = per_region_correlation(lat_neurons, 'latency')
-print('\n|Modulation index| vs expression per region\n', res_mi.round(3).to_string())
-print('\nLatency vs expression per region\n', res_lat.round(3).to_string())
 
 
 # %% Plot per-region correlations
@@ -128,7 +152,6 @@ def scatter_per_region(groups, ylabel, ylim_zero=False):
                 sns.regplot(data=g, x='rel_fluo', y='mean', ax=ax, scatter=False, ci=None,
                             line_kws={'color': color, 'lw': 1})
                 title += f'\n{name[:3]}: r={r:.2f}, p={p:.2f}'
-                print(f'{region} {name}: r = {r:.2f}, p = {p:.3f}, n = {g.shape[0]} mice')
             else:
                 title += f'\n{name[:3]}: n={g.shape[0]}'
         if ylim_zero:
@@ -194,7 +217,6 @@ f, axs = plt.subplots(1, len(panels), figsize=(9, 1.75), dpi=dpi)
 for ax, (col, label) in zip(axs, panels):
     d = per_mouse.dropna(subset=[col])
     rho, p = pearsonr(d['rel_fluo'], d[col])
-    print(f'{col}: r = {rho:.2f}, p = {p:.3f}, n = {d.shape[0]} mice')
     sns.regplot(data=d, x='rel_fluo', y=col, ax=ax, ci=None,
                 scatter_kws={'s': 5, 'color': 'k'}, line_kws={'color': 'tab:red', 'lw': 1})
     ax.set(xlabel='Relative expression (%)', ylabel=label,
@@ -207,37 +229,59 @@ plt.tight_layout()
 # %% Region effect with and without expression as covariate
 # Neuron-level mixed models with a random intercept per mouse:
 #   without:  value ~ C(region)            + (1 | mouse)
-#   with:     value ~ C(region) + rel_fluo + (1 | mouse)
+#   with:     value ~ C(region) + rel_fluo_z + (1 | mouse)
 # The region effect is tested with a likelihood-ratio test against the same model without
 # C(region) (fit with ML, not REML, because the fixed effects differ between the models).
 # Regions use deviation (sum-to-zero) coding, so each region coefficient is that region's
 # deviation from the grand mean over regions (not from a reference region). The omitted last
 # level is reconstructed as minus the sum of the other coefficients.
 
+# Optimizers tried in this order. The default 'lbfgs' is not used: on these data it runs into
+# the boundary (mouse variance = 0) and returns llf = inf while still reporting convergence.
+FIT_METHODS = ['powell', 'nm']
+
+
+def fit_mixed(formula, df):
+    """ML fit with a random intercept per mouse. Tries each optimizer in turn and returns the
+    first fit that converged with a finite log-likelihood."""
+    model = smf.mixedlm(formula, df, groups=df['subject'])
+    for method in FIT_METHODS:
+        fit = model.fit(reml=False, method=method, maxiter=5000)
+        if fit.converged and np.isfinite(fit.llf):
+            return fit
+    raise RuntimeError(f'No optimizer converged for: {formula}')
+
+
 def fit_lrt(df, value, covariate):
-    full = smf.mixedlm(f'{value} ~ C(region, Sum){covariate}', df,
-                       groups=df['subject']).fit(reml=False)
-    null = smf.mixedlm(f'{value} ~ 1{covariate}', df, groups=df['subject']).fit(reml=False)
+    full = fit_mixed(f'{value} ~ C(region, Sum){covariate}', df)
+    null = fit_mixed(f'{value} ~ 1{covariate}', df)
     lr = 2 * (full.llf - null.llf)
     dof = len(full.fe_params) - len(null.fe_params)
     return full, lr, dof, chi2.sf(lr, dof)
 
 
-def region_effect(df, value):
-    df = df.dropna(subset=[value, 'rel_fluo'])
-    fits = {}
-    print(f'\n===== {value}: region effect (n = {df.shape[0]} neurons, '
-          f'{df["subject"].nunique()} mice) =====')
-    for name, cov in [('without', ''), ('with', ' + rel_fluo')]:
+def region_effect(df, value, label):
+    """Fit the models and print a short summary answering:
+    (1) do regions differ after accounting for mouse-to-mouse variance?
+    (2) does expression predict the value (controlling for region)?"""
+    df = df.dropna(subset=[value, 'rel_fluo_z'])
+    fits, lrt = {}, {}
+    for name, cov in [('without', ''), ('with', ' + rel_fluo_z')]:
         mdl, lr, dof, p = fit_lrt(df, value, cov)
-        fits[name] = mdl
-        print(f'{name:>7} expression: region LRT chi2({dof}) = {lr:.2f}, p = {p:.2g}, '
-              f'mouse var = {mdl.cov_re.iloc[0, 0]:.4f}, converged = {mdl.converged}')
-    print(f'expression beta = {fits["with"].params["rel_fluo"]:.5f}, '
-          f'p = {fits["with"].pvalues["rel_fluo"]:.3f}')
+        fits[name], lrt[name] = mdl, (lr, dof, p)
+    lr, dof, p = lrt['without']
+    p_cov = lrt['with'][2]
+    beta, p_beta = fits['with'].params['rel_fluo_z'], fits['with'].pvalues['rel_fluo_z']
+    print(f'\n{label} ({df.shape[0]} neurons, {df["subject"].nunique()} mice, '
+          f'{df["region"].nunique()} regions)')
+    print(f'  (1) Region effect:  chi2({dof}) = {lr:.1f}, p = {p:.2g}  '
+          f'[with expression as covariate: p = {p_cov:.2g}]')
+    print(f'  (2) Expression:     beta = {beta:.3g} per SD ({beta / FLUO_SD:.3g} per %), '
+          f'p = {p_beta:.2g}, mouse var = {fits["with"].cov_re.iloc[0, 0]:.3g}')
+    if not all(m.converged for m in fits.values()):
+        print('  (warning: not all models converged)')
     coefs = pd.concat([deviation_coefs(m, df, name) for name, m in fits.items()], axis=1)
     coefs['shift'] = coefs['with'] - coefs['without']
-    print(coefs.round(4).to_string())
     return coefs
 
 
@@ -253,12 +297,41 @@ def deviation_coefs(mdl, df, name):
     return pd.DataFrame({name: est, f'p_{name}': p}, index=pd.Index(levels, name='region'))
 
 
-coefs_mi = region_effect(mi_neurons, 'abs_mi')
-coefs_lat = region_effect(lat_neurons, 'latency')
+print('\n===== Neuron-level mixed models, random intercept per mouse =====')
+coefs_mi = region_effect(mi_neurons, 'abs_mi', '|Modulation index|')
+# Signed MI: region differences in net modulation (balance of enhancement and suppression)
+coefs_signed_mi = region_effect(mi_neurons, 'mod_index', 'Signed modulation index')
+coefs_lat = region_effect(lat_neurons, 'latency', 'Latency (ms)')
+# Percentage modulated: linear probability model on 0/100 per neuron, so region deviations are
+# in percentage points
+coefs_perc = region_effect(all_neurons, 'perc_mod', 'Modulated neurons (%)')
+
+# Logistic checks for the binary outcome:
+# - Region: logistic regression with mouse as a fixed effect, so regions are compared within
+#   mice; likelihood-ratio test against the model without region.
+# - Expression: logistic GEE with neurons clustered by mouse (exchangeable correlation within
+#   mouse), bias-reduced robust SE because there are only ~10 mice. The GEE can't be used for
+#   the region test: its robust covariance has rank < 12 with this few mice.
+bin_df = all_neurons.assign(modulated=all_neurons['modulated'].astype(int))
+glm_full = smf.glm('modulated ~ C(region) + C(subject)', bin_df,
+                   family=sm.families.Binomial()).fit()
+glm_null = smf.glm('modulated ~ C(subject)', bin_df, family=sm.families.Binomial()).fit()
+glm_lr = 2 * (glm_full.llf - glm_null.llf)
+glm_dof = glm_full.df_model - glm_null.df_model
+gee = smf.gee('modulated ~ C(region, Sum) + rel_fluo_z', 'subject', bin_df,
+              family=sm.families.Binomial(),
+              cov_struct=sm.cov_struct.Exchangeable()).fit(cov_type='bias_reduced')
+print(f'  Logistic check, region (mouse as fixed effect): chi2({glm_dof:.0f}) = {glm_lr:.1f}, '
+      f'p = {chi2.sf(glm_lr, glm_dof):.2g}')
+print(f'  Logistic check, expression (GEE): OR = {np.exp(gee.params["rel_fluo_z"]):.2f} per SD, '
+      f'p = {gee.pvalues["rel_fluo_z"]:.2g}')
 
 # Plot region deviations without vs with the covariate, and the shift per region
-f, axs = plt.subplots(2, 2, figsize=(4.5, 4), dpi=dpi)
-for row, coefs, title in [(0, coefs_mi, '|Modulation index|'), (1, coefs_lat, 'Latency (ms)')]:
+f, axs = plt.subplots(4, 2, figsize=(4.5, 8), dpi=dpi)
+for row, coefs, title in [(0, coefs_mi, '|Modulation index|'),
+                          (1, coefs_signed_mi, 'Signed modulation index'),
+                          (2, coefs_lat, 'Latency (ms)'),
+                          (3, coefs_perc, 'Modulated neurons (%)')]:
     ax = axs[row, 0]
     ax.scatter(coefs['without'], coefs['with'], s=5, color='k')
     lims = [np.min(coefs[['without', 'with']].values), np.max(coefs[['without', 'with']].values)]
@@ -278,41 +351,48 @@ plt.savefig(join(fig_path, 'region_effect_with_without_expression.pdf'))
 plt.savefig(join(fig_path, 'region_effect_with_without_expression.jpg'), dpi=600)
 
 
-# %% Mixed model results vs expression as scatter plots (|MI| and latency)
+# %% Mixed model results vs expression as scatter plots (MI of enhanced and suppressed neurons, latency)
 # Partial residuals: each neuron's value minus the model-estimated region effect, so what is
 # left is grand mean + expression effect + mouse intercept + noise. These are averaged per mouse
 # (dot size = number of neurons, as the model weights mice by their neurons). The line and band
 # are the model's fixed expression effect with its 95% CI, at the grand mean over regions.
 
-def plot_mixed_model(ax, df, value, ylabel, unit):
-    df = df.dropna(subset=[value, 'rel_fluo'])
-    mdl = smf.mixedlm(f'{value} ~ C(region, Sum) + rel_fluo', df,
-                      groups=df['subject']).fit(reml=False)
-    b0, b1 = mdl.fe_params['Intercept'], mdl.fe_params['rel_fluo']
+def plot_mixed_model(ax, df, value, ylabel, color='k'):
+    # Fit on standardized expression, plot on the original % axis
+    df = df.dropna(subset=[value, 'rel_fluo_z'])
+    mdl = fit_mixed(f'{value} ~ C(region, Sum) + rel_fluo_z', df)
+    b0, b1 = mdl.fe_params['Intercept'], mdl.fe_params['rel_fluo_z']
     fixed = mdl.model.exog @ mdl.fe_params.values
-    df = df.assign(partial=df[value] - fixed + b0 + b1 * df['rel_fluo'])
+    df = df.assign(partial=df[value] - fixed + b0 + b1 * df['rel_fluo_z'])
     pm = df.groupby(['subject', 'rel_fluo'])['partial'].agg(['mean', 'size']).reset_index()
 
     x = np.linspace(df['rel_fluo'].min(), df['rel_fluo'].max(), 100)
-    X = np.column_stack([np.ones_like(x), x])
-    V = mdl.cov_params().loc[['Intercept', 'rel_fluo'], ['Intercept', 'rel_fluo']].values
+    x_z = (x - FLUO_MEAN) / FLUO_SD
+    X = np.column_stack([np.ones_like(x_z), x_z])
+    V = mdl.cov_params().loc[['Intercept', 'rel_fluo_z'], ['Intercept', 'rel_fluo_z']].values
     se = np.sqrt(np.einsum('ij,jk,ik->i', X, V, X))
-    y = b0 + b1 * x
+    y = b0 + b1 * x_z
 
-    ax.fill_between(x, y - 1.96 * se, y + 1.96 * se, color='tab:red', alpha=0.2, lw=0)
-    ax.plot(x, y, color='tab:red', lw=1)
-    ax.scatter(pm['rel_fluo'], pm['mean'], s=pm['size'] / pm['size'].max() * 30, color='k')
-    b1_str = f'{b1:.2f}' if abs(b1) >= 0.01 else f'{b1:.1e}'
+    line_color = 'tab:red' if color == 'k' else color
+    ax.fill_between(x, y - 1.96 * se, y + 1.96 * se, color=line_color, alpha=0.2, lw=0)
+    ax.plot(x, y, color=line_color, lw=1)
+    ax.scatter(pm['rel_fluo'], pm['mean'], s=pm['size'] / pm['size'].max() * 30, color=color)
+    ax.margins(y=0.2)  # extra space above and below the data
     ax.set(xlabel='Relative expression (%)', ylabel=ylabel,
-           title=f'p={mdl.pvalues["rel_fluo"]:.3f}')
+           title=('p<0.001' if mdl.pvalues['rel_fluo_z'] < 0.001
+                  else f'p={mdl.pvalues["rel_fluo_z"]:.3f}'))
     ax.title.set_fontsize(6)
-    print(f'{value} mixed model: beta = {b1:.5f}, p = {mdl.pvalues["rel_fluo"]:.4f}, '
-          f'{pm.shape[0]} mice, {df.shape[0]} neurons')
 
 
-f, (ax1, ax2) = plt.subplots(1, 2, figsize=(3.5, 1.75), dpi=dpi)
-plot_mixed_model(ax1, mi_neurons, 'abs_mi', 'Abs. modulation index', '/%')
-plot_mixed_model(ax2, lat_neurons, 'latency', 'Latency (ms)', 'ms/%')
+# Enhanced and suppressed modulated neurons, each with regions of too few neurons dropped
+min_region = lambda g: g.shape[0] >= MIN_NEURONS_PER_REGION
+enh_mi_neurons = mi_neurons[mi_neurons['mod_index'] > 0].groupby('region').filter(min_region)
+sup_mi_neurons = mi_neurons[mi_neurons['mod_index'] < 0].groupby('region').filter(min_region)
+
+f, (ax1, ax2, ax3) = plt.subplots(1, 3, figsize=(5.25, 1.75), dpi=dpi)
+plot_mixed_model(ax1, lat_neurons, 'latency', 'Latency (ms)')
+plot_mixed_model(ax2, enh_mi_neurons, 'mod_index', 'MI of enhanced neurons', color='tab:red')
+plot_mixed_model(ax3, sup_mi_neurons, 'mod_index', 'MI of suppressed neurons', color='tab:blue')
 sns.despine(trim=False)
 plt.tight_layout()
 plt.savefig(join(fig_path, 'modulation_vs_expression_mixed_model.pdf'))
